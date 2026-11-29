@@ -14,6 +14,7 @@
 #include <windowsx.h>
 #include <shellapi.h>
 #include <imm.h>
+#include <dwmapi.h>
 
 #ifndef WM_DPICHANGED
 #define WM_DPICHANGED 0x02E0
@@ -29,8 +30,30 @@ typedef HRESULT (WINAPI *PFN_SetProcessDpiAwareness)(int);
 typedef UINT (WINAPI *PFN_GetDpiForWindow)(HWND);
 typedef BOOL (WINAPI *PFN_AdjustWindowRectExForDpi)(LPRECT, DWORD, BOOL, DWORD, UINT);
 typedef int (WINAPI *PFN_GetSystemMetricsForDpi)(int, UINT);
-typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+typedef struct cui__win32_accent { int state, flags, color, animation; } cui__win32_accent;
+typedef struct cui__win32_composition { int attribute; void *data; SIZE_T size; } cui__win32_composition;
+typedef BOOL (WINAPI *PFN_SetWindowCompositionAttribute)(HWND, cui__win32_composition *);
 typedef HANDLE (WINAPI *PFN_CreateWaitableTimerExW)(LPSECURITY_ATTRIBUTES, LPCWSTR, DWORD, DWORD);
+
+#ifndef PFD_SUPPORT_COMPOSITION
+#define PFD_SUPPORT_COMPOSITION 0x00008000
+#endif
+
+#ifndef DWMWA_SYSTEMBACKDROP_TYPE
+#define CUI__DWMWA_SYSTEMBACKDROP_TYPE 38
+#else
+#define CUI__DWMWA_SYSTEMBACKDROP_TYPE DWMWA_SYSTEMBACKDROP_TYPE
+#endif
+#ifndef DWMWA_MICA_EFFECT
+#define CUI__DWMWA_MICA_EFFECT 1029
+#else
+#define CUI__DWMWA_MICA_EFFECT DWMWA_MICA_EFFECT
+#endif
+/* Values of DWM_SYSTEMBACKDROP_TYPE on Windows 11 22H2 and later. */
+#define CUI__DWMSBT_NONE 1
+#define CUI__DWMSBT_MAINWINDOW 2
+#define CUI__DWMSBT_TRANSIENTWINDOW 3
+#define CUI__DWMSBT_TABBEDWINDOW 4
 
 #define WGL_CONTEXT_MAJOR_VERSION_ARB_ 0x2091
 #define WGL_CONTEXT_MINOR_VERSION_ARB_ 0x2092
@@ -53,8 +76,18 @@ typedef struct {
     bool in_size_move;
     double transition_until;   /* a DWM maximize, minimize or restore animation runs until then */
     bool swap_fast, vsync;     /* the swap interval is 0 for that animation; vsync as the app asked */
+    cui_window_backdrop backdrop;   /* the material last applied to the window */
+    uint8_t opacity;      /* the background opacity last applied to the window */
     PFN_wglSwapIntervalEXT set_swap_interval;
     BITMAPINFO bmi;
+    HBITMAP alpha_bitmap;      /* 32-bpp DIB section used to present with alpha over a system backdrop */
+    HDC alpha_dc;
+    HGDIOBJ alpha_old;
+    void *alpha_bits;
+    int alpha_width, alpha_height;   /* the DIB's size in pixels; it is remade when the window changes size */
+    uint8_t *scratch;          /* a GL frame read back for a layered window */
+    size_t scratch_size;
+    bool gl_composed;          /* the GL pixel format keeps alpha and composes with DWM */
     HANDLE timer;          /* timed waits: high resolution where Windows has it (10 1803 and later) */
     int frame_dark;        /* the theme the system's frame was last set to: 1 dark, 0 light, -1 not yet */
 } cui__win32;
@@ -65,6 +98,11 @@ static PFN_AdjustWindowRectExForDpi cui__AdjustWindowRectExForDpi;
 static PFN_GetSystemMetricsForDpi cui__GetSystemMetricsForDpi;
 
 static cui__win32 *cui__w(cui_app *app) { return app->plat; }
+static void cui__win32_alpha_dib_release(cui__win32 *w);
+static uint8_t *cui__win32_scratch(cui__win32 *w, size_t size);
+static bool cui__win32_alpha_dib(cui_app *app, int width, int height);
+static bool cui__win32_present_layered(cui_app *app, const void *bgra, int width, int height, int stride);
+static LRESULT cui__win32_layered_hit_test(cui_app *app, HWND hwnd, LPARAM lp);
 
 double cui__plat_now(void) {
     static LARGE_INTEGER freq;
@@ -118,16 +156,123 @@ static float cui__win32_window_scale(HWND hwnd) {
 }
 
 static void cui__win32_dark_titlebar(HWND hwnd, bool dark) {
-    static PFN_DwmSetWindowAttribute set;
+    BOOL v = dark ? TRUE : FALSE;
+    if (FAILED(DwmSetWindowAttribute(hwnd, 20, &v, sizeof v))) DwmSetWindowAttribute(hwnd, 19, &v, sizeof v);
+}
+
+/* A system backdrop paints behind the whole window, but it is only visible where the
+ * window has no pixels of its own. Every backdrop mode extends the DWM frame over the
+ * client area and clears the frame background to the alpha the mode asks for (0 for
+ * the materials and the always-on blur, `opacity` for the translucent mode);
+ * cui__plat_present keeps that alpha when it puts a software frame on screen, and the
+ * OpenGL surface is composed with it. The translucent and always-on blur modes use a
+ * layered window, so they draw their title bar; the others keep the system title bar. */
+static bool cui__win32_legacy_acrylic(HWND hwnd, bool enable, bool dark) {
+    static PFN_SetWindowCompositionAttribute set;
     static bool tried;
     if (!tried) {
         tried = true;
-        HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
-        if (dwm) set = (PFN_DwmSetWindowAttribute)(void *)GetProcAddress(dwm, "DwmSetWindowAttribute");
+        HMODULE user32 = GetModuleHandleW(L"user32.dll");
+        if (user32)
+            set = (PFN_SetWindowCompositionAttribute)(void *)GetProcAddress(user32, "SetWindowCompositionAttribute");
     }
-    if (!set) return;
-    BOOL v = dark ? TRUE : FALSE;
-    if (FAILED(set(hwnd, 20, &v, sizeof v))) set(hwnd, 19, &v, sizeof v);
+    if (!set) return false;
+    cui__win32_accent accent;
+    memset(&accent, 0, sizeof accent);
+    if (enable) {
+        accent.state = 4;          /* ACCENT_ENABLE_ACRYLICBLURBEHIND */
+        accent.color = dark ? 0x66000000 : 0x66FFFFFF;   /* ABGR: the theme's tint */
+    }
+    cui__win32_composition data;
+    data.attribute = 19;           /* WCA_ACCENT_POLICY */
+    data.data = &accent;
+    data.size = sizeof accent;
+    return set(hwnd, &data) != FALSE;
+}
+
+static bool cui__win32_set_backdrop(cui_app *app, cui_window_backdrop backdrop) {
+    cui__win32 *w = cui__w(app);
+    if (!w || !w->hwnd || !app->ui) return false;
+    cui_window_backdrop requested = backdrop;
+    /* The GPU swapchain is opaque, and a GL surface without a composed pixel format
+     * cannot keep the frame's alpha: keep the window opaque and report the fallback. */
+    bool unsupported = backdrop != CUI_BACKDROP_NONE && (app->gpu || (app->gl && !w->gl_composed));
+    if (unsupported) backdrop = CUI_BACKDROP_NONE;
+    if (!unsupported && backdrop == w->backdrop &&
+        (backdrop != CUI_BACKDROP_TRANSLUCENT || app->desc.opacity == w->opacity)) return true;
+    HWND hwnd = w->hwnd;
+    cui_window_backdrop applied = backdrop;
+    bool always = backdrop == CUI_BACKDROP_BLUR_ALWAYS;
+    bool translucent = backdrop == CUI_BACKDROP_TRANSLUCENT;
+    bool material = backdrop == CUI_BACKDROP_WINDOW || backdrop == CUI_BACKDROP_SIDEBAR ||
+                    backdrop == CUI_BACKDROP_POPOVER || backdrop == CUI_BACKDROP_BLUR || always;
+    bool layered = always || translucent;
+    bool extend = material || translucent;
+
+    /* A translucent background and the always-on blur need a layered window for
+     * per-pixel alpha. The window, sidebar and popover materials stay ordinary
+     * windows with the system title bar. */
+    LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    LONG_PTR wanted = ex & ~(LONG_PTR)WS_EX_LAYERED;
+    if (layered) wanted |= WS_EX_LAYERED;
+    if (wanted != ex) {
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted);
+        SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    cui__win32_dark_titlebar(hwnd, cui_get_theme_mode(app->ui) == CUI_THEME_DARK);
+
+    int type = CUI__DWMSBT_NONE;
+    if (backdrop == CUI_BACKDROP_WINDOW) type = CUI__DWMSBT_MAINWINDOW;
+    else if (backdrop == CUI_BACKDROP_SIDEBAR) type = CUI__DWMSBT_TABBEDWINDOW;
+    else if (backdrop == CUI_BACKDROP_POPOVER || backdrop == CUI_BACKDROP_BLUR) type = CUI__DWMSBT_TRANSIENTWINDOW;
+    MARGINS margins;
+    memset(&margins, 0, sizeof margins);
+    if (extend) margins.cxLeftWidth = margins.cxRightWidth = margins.cyTopHeight = margins.cyBottomHeight = -1;
+    DwmExtendFrameIntoClientArea(hwnd, &margins);
+    bool accent_ok = true;
+    if (always) accent_ok = cui__win32_legacy_acrylic(hwnd, true, cui_get_theme_mode(app->ui) == CUI_THEME_DARK);
+    else (void)cui__win32_legacy_acrylic(hwnd, false, cui_get_theme_mode(app->ui) == CUI_THEME_DARK);
+    HRESULT hr = DwmSetWindowAttribute(hwnd, CUI__DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof type);
+    bool material_ok = SUCCEEDED(hr);
+    if (!material_ok && backdrop == CUI_BACKDROP_WINDOW) {
+        BOOL mica = TRUE;   /* Windows 11 21H2, before SYSTEMBACKDROP_TYPE */
+        material_ok = SUCCEEDED(DwmSetWindowAttribute(hwnd, CUI__DWMWA_MICA_EFFECT, &mica, sizeof mica));
+    }
+    if (!material_ok && material && !always) {
+        /* Before Windows 11 22H2 the system has no such material: keep the window usable
+         * and opaque instead of leaving a transparent client area with nothing behind it. */
+        memset(&margins, 0, sizeof margins);
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
+        material = false;
+        applied = CUI_BACKDROP_NONE;
+    }
+    if (always && !accent_ok) {
+        /* SetWindowCompositionAttribute is unavailable: keep the window opaque. */
+        memset(&margins, 0, sizeof margins);
+        DwmExtendFrameIntoClientArea(hwnd, &margins);
+        ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if (ex & WS_EX_LAYERED) {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & ~(LONG_PTR)WS_EX_LAYERED);
+            SetWindowPos(hwnd, NULL, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
+        material = false;
+        applied = CUI_BACKDROP_NONE;
+        always = false;
+    }
+    uint8_t alpha = 255;
+    if (material) alpha = 0;   /* the material or the always-on blur is the background */
+    else if (translucent) alpha = app->desc.opacity;
+    w->backdrop = applied;
+    w->opacity = app->desc.opacity;
+    app->desc.backdrop = applied;
+    cui__set_background_alpha(app->ui, alpha, applied != CUI_BACKDROP_NONE);
+    app->force_present = true;   /* the presentation path may change; submit the frame even when its pixels are unchanged */
+    cui_request_redraw(app->ui);   /* a mode change must repaint the frame, even when the alpha flag stays on */
+    return applied == requested;
+}
+
+bool cui__plat_set_backdrop(cui_app *app, cui_window_backdrop backdrop) {
+    return cui__win32_set_backdrop(app, backdrop);
 }
 
 /* The system's title bar and frame follow the app's theme: also when the app switches it with
@@ -433,6 +578,10 @@ static LRESULT CALLBACK cui__win32_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     case WM_CLOSE:
         app->running = false;
         return 0;
+    case WM_NCHITTEST:
+        if (w && (w->backdrop == CUI_BACKDROP_BLUR_ALWAYS || w->backdrop == CUI_BACKDROP_TRANSLUCENT))
+            return cui__win32_layered_hit_test(app, hwnd, lp);
+        break;
     case WM_SIZE:
         if (w) {
             w->width = LOWORD(lp);
@@ -584,6 +733,7 @@ static LRESULT CALLBACK cui__win32_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             if (dark >= 0) {
                 cui_set_theme(ui, dark ? CUI_THEME_DARK : CUI_THEME_LIGHT);
                 cui__win32_sync_frame_theme(app);
+                (void)cui__win32_legacy_acrylic(hwnd, app->desc.backdrop == CUI_BACKDROP_BLUR_ALWAYS, dark == 1);
             }
         }
         break;
@@ -601,7 +751,9 @@ bool cui__plat_init(cui_app *app) {
     WNDCLASSEXW wc;
     memset(&wc, 0, sizeof wc);
     wc.cbSize = sizeof wc;
-    wc.style = CS_OWNDC | CS_HREDRAW | CS_VREDRAW;
+    /* No CS_OWNDC: WS_EX_LAYERED (the translucent and always-on blur modes) does not
+     * work with it. The window keeps one DC, which is enough for GDI and WGL. */
+    wc.style = CS_HREDRAW | CS_VREDRAW;
     wc.lpfnWndProc = cui__win32_proc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_ARROW);
@@ -685,6 +837,9 @@ void cui__plat_shutdown(cui_app *app) {
     cui__win32 *w = cui__w(app);
     if (!w) return;
     if (w->glrc) { wglMakeCurrent(NULL, NULL); wglDeleteContext(w->glrc); }
+    cui__win32_alpha_dib_release(w);
+    free(w->scratch);
+    w->scratch = NULL;
     if (w->hdc) ReleaseDC(w->hwnd, w->hdc);
     if (w->timer) CloseHandle(w->timer);
     SetWindowLongPtrW(w->hwnd, GWLP_USERDATA, 0);   /* no more messages to the app */
@@ -708,13 +863,24 @@ bool cui__plat_gl_create(cui_app *app, bool vsync) {
     memset(&pfd, 0, sizeof pfd);
     pfd.nSize = sizeof pfd;
     pfd.nVersion = 1;
-    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER;
+    /* Composition keeps the frame's alpha, so a system backdrop shows through the
+     * OpenGL surface as it does through the software one. */
+    pfd.dwFlags = PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER | PFD_SUPPORT_COMPOSITION;
     pfd.iPixelType = PFD_TYPE_RGBA;
     pfd.cColorBits = 32;
     pfd.cAlphaBits = 8;
     pfd.iLayerType = PFD_MAIN_PLANE;
     int pf = ChoosePixelFormat(w->hdc, &pfd);
-    if (!pf || !SetPixelFormat(w->hdc, pf, &pfd)) return false;
+    if (!pf) return false;
+    /* A backdrop needs the frame's alpha. Check the format before SetPixelFormat
+     * commits it: a format that cannot compose would leave the software fallback
+     * presenting through GDI on a window whose format does not support GDI.
+     * With no backdrop yet, remember the answer for a later set_backdrop. */
+    PIXELFORMATDESCRIPTOR chosen;
+    w->gl_composed = DescribePixelFormat(w->hdc, pf, sizeof chosen, &chosen) &&
+                     (chosen.dwFlags & PFD_SUPPORT_COMPOSITION) && chosen.cAlphaBits > 0;
+    if (app->desc.backdrop != CUI_BACKDROP_NONE && !w->gl_composed) return false;
+    if (!SetPixelFormat(w->hdc, pf, &pfd)) return false;
     HGLRC legacy = wglCreateContext(w->hdc);
     if (!legacy) return false;
     wglMakeCurrent(w->hdc, legacy);
@@ -743,11 +909,264 @@ void cui__plat_gl_swap(cui_app *app) {
         app->present_fast = false;
         cui_request_redraw(app->ui);
     }
+    if ((w->backdrop == CUI_BACKDROP_BLUR_ALWAYS || w->backdrop == CUI_BACKDROP_TRANSLUCENT) && app->gl) {
+        /* A layered window cannot show the swap chain directly: read the frame
+         * back, swap RGBA to BGRA, and hand it to UpdateLayeredWindow in place
+         * of the swap. The frame is already premultiplied. */
+        const cui_draw_data *dd = cui_get_draw_data(app->ui);
+        int width = dd->width_px, height = dd->height_px;
+        uint8_t *pixels = width > 0 && height > 0 ? cui__win32_scratch(w, (size_t)width * (size_t)height * 4) : NULL;
+        if (pixels) {
+            cui_gl_read_pixels(app->gl, width, height, pixels);
+            uint8_t *p = pixels;
+            for (size_t i = 0, n = (size_t)width * (size_t)height; i < n; i++, p += 4) {
+                uint8_t r = p[0];
+                p[0] = p[2];
+                p[2] = r;
+            }
+            if (cui__win32_present_layered(app, pixels, width, height, width * 4)) return;
+            if (cui__win32_present_layered(app, pixels, width, height, width * 4)) return;   /* one retry after a style change */
+        }
+    }
     SwapBuffers(w->hdc);
+}
+
+/* When a system backdrop is active the frame is premultiplied BGRA with a transparent
+ * background. GDI's SetDIBitsToDevice drops alpha, so draw the buffer through a DIB
+ * section with AlphaBlend: the window keeps alpha 0 where the material should show. */
+static void cui__win32_alpha_dib_release(cui__win32 *w) {
+    if (w->alpha_dc) {
+        if (w->alpha_old) SelectObject(w->alpha_dc, w->alpha_old);
+        DeleteDC(w->alpha_dc);
+        w->alpha_dc = NULL;
+        w->alpha_old = NULL;
+    }
+    if (w->alpha_bitmap) { DeleteObject(w->alpha_bitmap); w->alpha_bitmap = NULL; }
+    w->alpha_bits = NULL;
+    w->alpha_width = w->alpha_height = 0;
+}
+
+static bool cui__win32_alpha_dib(cui_app *app, int width, int height) {
+    cui__win32 *w = cui__w(app);
+    if (w->alpha_dc && w->alpha_bits && w->alpha_width == width && w->alpha_height == height) return true;
+    cui__win32_alpha_dib_release(w);   /* a resize needs a surface of the new size */
+    BITMAPINFO *bmi = &w->bmi;
+    memset(bmi, 0, sizeof *bmi);
+    bmi->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi->bmiHeader.biWidth = width;
+    bmi->bmiHeader.biHeight = -height;   /* top down */
+    bmi->bmiHeader.biPlanes = 1;
+    bmi->bmiHeader.biBitCount = 32;
+    bmi->bmiHeader.biCompression = BI_RGB;
+    w->alpha_bitmap = CreateDIBSection(w->hdc, bmi, DIB_RGB_COLORS, &w->alpha_bits, NULL, 0);
+    if (!w->alpha_bitmap) return false;
+    w->alpha_dc = CreateCompatibleDC(w->hdc);
+    if (!w->alpha_dc) { DeleteObject(w->alpha_bitmap); w->alpha_bitmap = NULL; w->alpha_bits = NULL; return false; }
+    w->alpha_old = SelectObject(w->alpha_dc, w->alpha_bitmap);
+    if (!w->alpha_old || w->alpha_old == HGDI_ERROR) {
+        DeleteDC(w->alpha_dc);
+        w->alpha_dc = NULL;
+        DeleteObject(w->alpha_bitmap);
+        w->alpha_bitmap = NULL;
+        w->alpha_bits = NULL;
+        return false;
+    }
+    w->alpha_width = width;
+    w->alpha_height = height;
+    return true;
+}
+
+static void cui__win32_present_alpha(cui_app *app, const void *bgra, int width, int height, int stride) {
+    cui__win32 *w = cui__w(app);
+    if (!cui__win32_alpha_dib(app, width, height)) return;
+    memcpy(w->alpha_bits, bgra, (size_t)stride * (size_t)height);
+    /* Clear the destination: inside the glass frame black is transparent, so parts that
+     * became transparent since the last frame do not linger. */
+    BitBlt(w->hdc, 0, 0, width, height, NULL, 0, 0, BLACKNESS);
+    BLENDFUNCTION blend;
+    blend.BlendOp = AC_SRC_OVER;
+    blend.BlendFlags = 0;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;   /* CUI's frame is premultiplied */
+    AlphaBlend(w->hdc, 0, 0, width, height, w->alpha_dc, 0, 0, width, height, blend);
+}
+
+static uint8_t *cui__win32_scratch(cui__win32 *w, size_t size) {
+    if (w->scratch_size < size) {
+        free(w->scratch);
+        w->scratch = malloc(size);
+        w->scratch_size = w->scratch ? size : 0;
+    }
+    return w->scratch;
+}
+
+static bool cui__win32_layered_geometry(cui__win32 *w, int *ox, int *oy, int *ww, int *wh) {
+    RECT wr;
+    POINT client = { 0, 0 };
+    if (!GetWindowRect(w->hwnd, &wr) || !ClientToScreen(w->hwnd, &client)) return false;
+    *ox = client.x - wr.left;
+    *oy = client.y - wr.top;
+    *ww = wr.right - wr.left;
+    *wh = wr.bottom - wr.top;
+    return *ww > 0 && *wh > 0;
+}
+
+static int cui__win32_button_width(cui__win32 *w) {
+    int bw = cui__win32_metric(SM_CXSIZE, cui__win32_dpi(w->hwnd));
+    return bw > 0 ? bw : (int)(30 * w->scale + 0.5f);
+}
+
+/* A layered window cannot show the system non-client area: its bitmap covers the whole
+ * window. Draw the caption, icon and buttons into that bitmap and let the window's
+ * WM_NCHITTEST route the clicks to the caption and the system buttons. */
+static void cui__win32_draw_title_bar(cui_app *app, HDC dc, int ww, int wh, int ox, int oy) {
+    cui__win32 *w = cui__w(app);
+    cui_color bg = app->ui->theme.colors[CUI_TOKEN_SURFACE];
+    cui_color fg = app->ui->theme.colors[CUI_TOKEN_FOREGROUND];
+    HBRUSH brush = CreateSolidBrush(RGB(bg.r, bg.g, bg.b));
+    RECT all = { 0, 0, ww, wh };
+    FillRect(dc, &all, brush);
+    DeleteObject(brush);
+
+    int bw = cui__win32_button_width(w);
+    int g = (int)(5 * w->scale + 0.5f);
+    if (g < 3) g = 3;
+    LONG_PTR style = GetWindowLongPtrW(w->hwnd, GWL_STYLE);
+    bool can_min = (style & WS_MINIMIZEBOX) != 0;
+    bool can_max = (style & WS_MAXIMIZEBOX) != 0;
+    int count = 1 + (can_min ? 1 : 0) + (can_max ? 1 : 0);
+    HPEN pen = CreatePen(PS_SOLID, 1, RGB(fg.r, fg.g, fg.b));
+    HGDIOBJ old_pen = SelectObject(dc, pen);
+    HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    int cy = oy / 2;
+    int close_x = ww - bw + bw / 2;
+    int max_x = ww - 2 * bw + bw / 2;
+    int min_x = ww - (can_max ? 3 : 2) * bw + bw / 2;
+    if (bw > 0) {
+        if (can_min) {
+            MoveToEx(dc, min_x - g, cy + g / 2, NULL);
+            LineTo(dc, min_x + g, cy + g / 2);
+        }
+        if (can_max) {
+            if (IsZoomed(w->hwnd)) {
+                Rectangle(dc, max_x - g + 2, cy - g - 2, max_x + g + 2, cy + g - 2);
+                Rectangle(dc, max_x - g - 2, cy - g + 2, max_x + g - 2, cy + g + 2);
+            } else {
+                Rectangle(dc, max_x - g, cy - g, max_x + g, cy + g);
+            }
+        }
+        MoveToEx(dc, close_x - g, cy - g, NULL);
+        LineTo(dc, close_x + g, cy + g);
+        MoveToEx(dc, close_x - g, cy + g, NULL);
+        LineTo(dc, close_x + g, cy - g);
+    }
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    DeleteObject(pen);
+
+    int icon_size = cui__win32_metric(SM_CXSMICON, cui__win32_dpi(w->hwnd));
+    if (icon_size <= 0) icon_size = (int)(16 * w->scale + 0.5f);
+    HICON icon = (HICON)(INT_PTR)SendMessageW(w->hwnd, WM_GETICON, ICON_SMALL, 0);
+    if (!icon) icon = (HICON)(INT_PTR)GetClassLongPtrW(w->hwnd, GCLP_HICONSM);
+    int left = ox + 8;
+    if (icon) {
+        DrawIconEx(dc, left, (oy - icon_size) / 2, icon, icon_size, icon_size, 0, NULL, DI_NORMAL);
+        left += icon_size + 8;
+    }
+
+    WCHAR title[256];
+    GetWindowTextW(w->hwnd, title, 256);
+    NONCLIENTMETRICSW ncm;
+    memset(&ncm, 0, sizeof ncm);
+    ncm.cbSize = sizeof ncm;
+    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0)) {
+        HFONT font = CreateFontIndirectW(&ncm.lfCaptionFont);
+        HGDIOBJ old_font = font ? SelectObject(dc, font) : NULL;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(fg.r, fg.g, fg.b));
+        RECT tr = { left, 0, ww - count * bw - 8, oy };
+        if (tr.right > tr.left) DrawTextW(dc, title, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        if (font) { SelectObject(dc, old_font); DeleteObject(font); }
+    }
+}
+
+static LRESULT cui__win32_layered_hit_test(cui_app *app, HWND hwnd, LPARAM lp) {
+    cui__win32 *w = cui__w(app);
+    int ox, oy, ww, wh;
+    if (!cui__win32_layered_geometry(w, &ox, &oy, &ww, &wh)) return HTCLIENT;
+    RECT wr;
+    GetWindowRect(hwnd, &wr);
+    int x = GET_X_LPARAM(lp) - wr.left;
+    int y = GET_Y_LPARAM(lp) - wr.top;
+    if (x < 0 || y < 0 || x >= ww || y >= wh) return HTNOWHERE;
+    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    bool resizable = (style & WS_THICKFRAME) != 0;
+    bool can_min = (style & WS_MINIMIZEBOX) != 0;
+    bool can_max = (style & WS_MAXIMIZEBOX) != 0;
+    int border = ox;
+    if (resizable && y < border) {
+        if (x < border) return HTTOPLEFT;
+        if (x >= ww - border) return HTTOPRIGHT;
+        return HTTOP;
+    }
+    if (y < oy) {
+        /* The caption reaches the window edges; the buttons sit inside it. */
+        int bw = cui__win32_button_width(w);
+        if (bw > 0) {
+            if (x >= ww - bw) return HTCLOSE;
+            if (can_max && x >= ww - 2 * bw) return HTMAXBUTTON;
+            if (can_min && x >= ww - (can_max ? 3 : 2) * bw) return HTMINBUTTON;
+        }
+        return HTCAPTION;
+    }
+    if (resizable) {
+        if (x < border) return y >= wh - border ? HTBOTTOMLEFT : HTLEFT;
+        if (x >= ww - border) return y >= wh - border ? HTBOTTOMRIGHT : HTRIGHT;
+        if (y >= wh - border) return HTBOTTOM;
+    }
+    return HTCLIENT;
+}
+
+static bool cui__win32_present_layered(cui_app *app, const void *bgra, int width, int height, int stride) {
+    cui__win32 *w = cui__w(app);
+    int ox, oy, ww, wh;
+    if (!cui__win32_layered_geometry(w, &ox, &oy, &ww, &wh)) return false;
+    if (!cui__win32_alpha_dib(app, ww, wh)) return false;
+    cui__win32_draw_title_bar(app, w->alpha_dc, ww, wh, ox, oy);
+    GdiFlush();   /* the GDI caption must be in the DIB before the raw alpha pass */
+    uint32_t *bits = w->alpha_bits;
+    for (size_t i = 0, n = (size_t)ww * (size_t)wh; i < n; i++) bits[i] |= 0xFF000000;   /* the frame is opaque */
+    int sx = ox < 0 ? -ox : 0, sy = oy < 0 ? -oy : 0;
+    int dx = ox < 0 ? 0 : ox, dy = oy < 0 ? 0 : oy;
+    int cw = width - sx, ch = height - sy;
+    if (cw > ww - dx) cw = ww - dx;
+    if (ch > wh - dy) ch = wh - dy;
+    if (cw > 0 && ch > 0) {
+        for (int y = 0; y < ch; y++)
+            memcpy((uint8_t *)w->alpha_bits + (size_t)(dy + y) * (size_t)ww * 4 + (size_t)dx * 4,
+                   (const uint8_t *)bgra + (size_t)(sy + y) * (size_t)stride + (size_t)sx * 4, (size_t)cw * 4);
+    }
+    POINT src = { 0, 0 };
+    SIZE size = { ww, wh };
+    BLENDFUNCTION blend;
+    blend.BlendOp = AC_SRC_OVER;
+    blend.BlendFlags = 0;
+    blend.SourceConstantAlpha = 255;
+    blend.AlphaFormat = AC_SRC_ALPHA;
+    return UpdateLayeredWindow(w->hwnd, NULL, NULL, &size, w->alpha_dc, &src, 0, &blend, ULW_ALPHA) != FALSE;
 }
 
 void cui__plat_present(cui_app *app, const void *bgra, int width, int height, int stride) {
     cui__win32 *w = cui__w(app);
+    if (w->backdrop == CUI_BACKDROP_BLUR_ALWAYS || w->backdrop == CUI_BACKDROP_TRANSLUCENT) {
+        if (!cui__win32_present_layered(app, bgra, width, height, stride))
+            (void)cui__win32_present_layered(app, bgra, width, height, stride);   /* one retry: the first frame can race the style change */
+        return;
+    }
+    if (app->ui && app->ui->background_alpha_set) {
+        cui__win32_present_alpha(app, bgra, width, height, stride);
+        return;
+    }
     BITMAPINFO *bmi = &w->bmi;
     memset(bmi, 0, sizeof *bmi);
     bmi->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
