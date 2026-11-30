@@ -1029,11 +1029,13 @@ static bool cui__win32_present_layered(cui_app *app, const void *bgra, int width
     if (!cui__win32_alpha_dib(app, ww, wh)) return false;
     uint32_t *bits = w->alpha_bits;
     uint32_t tint = w->backdrop == CUI_BACKDROP_TRANSLUCENT ? w->opacity : 0;
-    cui_color surface = app->ui->theme.colors[CUI_TOKEN_SURFACE];
+    /* The border around the frame uses the frame's own clear color, so it blends
+     * with the background instead of showing as a band. */
+    cui_color background = app->ui->theme.colors[CUI_TOKEN_BACKGROUND];
     uint32_t base = (tint << 24) |
-                    (((uint32_t)surface.r * tint / 255) << 16) |
-                    (((uint32_t)surface.g * tint / 255) << 8) |
-                    ((uint32_t)surface.b * tint / 255);
+                    (((uint32_t)background.r * tint / 255) << 16) |
+                    (((uint32_t)background.g * tint / 255) << 8) |
+                    ((uint32_t)background.b * tint / 255);
     for (size_t i = 0, n = (size_t)ww * (size_t)wh; i < n; i++) bits[i] = base;
     int sx = ox < 0 ? -ox : 0, sy = oy < 0 ? -oy : 0;
     int dx = ox < 0 ? 0 : ox, dy = oy < 0 ? 0 : oy;
