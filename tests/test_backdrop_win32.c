@@ -1,6 +1,8 @@
 /* Win32 window backdrops: the DWM material behind the window and the per-pixel
  * alpha that lets it show through. The translucent mode changes only the
- * background alpha; the drawn title bar and the components stay opaque.
+ * background alpha; the components stay opaque. A layered window has no system
+ * title bar, border or shadow; cui_test_title_bar_win32 covers cui_title_bar,
+ * which an app draws in these modes.
  *   cui_test_backdrop_win32
  * The backdrop type is read back with DwmGetWindowAttribute; a system without it
  * reports -1 and the material checks allow that. */
@@ -26,12 +28,6 @@ static int cui__backdrop_type(HWND hwnd) {
 }
 
 static bool cui__is_layered(HWND hwnd) { return (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED) != 0; }
-
-static LRESULT cui__hit_test(HWND hwnd, int x, int y) {
-    RECT r;
-    GetWindowRect(hwnd, &r);
-    return SendMessageW(hwnd, WM_NCHITTEST, 0, MAKELPARAM(r.left + x, r.top + y));
-}
 
 static bool cui__step(cui_app *app) {
     if (!cui_app_frame(app)) return false;
@@ -181,22 +177,6 @@ int main(void) {
         expect(cui_app_backdrop(app) == CUI_BACKDROP_NONE, "the always-on blur falls back to the opaque backdrop");
         expect(!cui__is_layered(hwnd), "the always-on blur fallback removes the layered window");
         expect(alpha == 255, "the always-on blur fallback is opaque");
-    }
-    if (cui__is_layered(hwnd)) {
-        RECT wr;
-        POINT client = { 0, 0 };
-        GetWindowRect(hwnd, &wr);
-        ClientToScreen(hwnd, &client);
-        int ox = client.x - wr.left, oy = client.y - wr.top;
-        int ww = wr.right - wr.left;
-        printf("layered caption: client at %d,%d, window %d wide\n", ox, oy, ww);
-        expect(oy > 0, "the layered window has a caption area");
-        expect(cui__hit_test(hwnd, ww / 2, oy / 2) == HTCAPTION, "the caption hit test returns HTCAPTION");
-        LRESULT close_hit = cui__hit_test(hwnd, ww - 10, oy / 2);
-        printf("close hit: %ld (window %d wide, client at %d,%d)\n", (long)close_hit, ww, ox, oy);
-        expect(close_hit == HTCLOSE, "the close button hit test returns HTCLOSE");
-    } else {
-        printf("always-on blur unavailable: caption hit tests skipped\n");
     }
 
     /* The DIB that carries the frame's alpha is remade when the window grows;

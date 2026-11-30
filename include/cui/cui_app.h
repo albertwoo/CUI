@@ -52,12 +52,14 @@ typedef enum cui_window_state {
  * material: a window, sidebar or popover material, a blur behind the window, or
  * a translucent background. A backend that cannot provide one leaves the window
  * opaque. The background is transparent where the material shows; the components
- * and the title bar stay opaque. */
+ * stay opaque. CUI_BACKDROP_TRANSLUCENT and CUI_BACKDROP_BLUR_ALWAYS need a
+ * per-pixel layered window, which Windows gives no system title bar, border or
+ * shadow: set custom_title_bar and draw cui_title_bar for a title bar there. */
 typedef enum cui_window_backdrop {
     CUI_BACKDROP_NONE = 0,      /* an opaque window, the default */
-    CUI_BACKDROP_TRANSLUCENT,   /* the desktop shows through the background; opacity controls it */
+    CUI_BACKDROP_TRANSLUCENT,   /* the desktop shows through the background; opacity controls it; layered, no system frame */
     CUI_BACKDROP_BLUR,          /* a blur behind the window, following window focus */
-    CUI_BACKDROP_BLUR_ALWAYS,   /* a blur that stays when the window is not focused */
+    CUI_BACKDROP_BLUR_ALWAYS,   /* a blur that stays when the window is not focused; layered, no system frame */
     CUI_BACKDROP_WINDOW,        /* the window material: Mica, or window vibrancy */
     CUI_BACKDROP_SIDEBAR,       /* the sidebar or tabbed variant: Mica Alt, or sidebar vibrancy */
     CUI_BACKDROP_POPOVER        /* the transient variant: desktop Acrylic, or popover vibrancy */
@@ -110,8 +112,11 @@ typedef struct cui_app_desc {
     bool custom_title_bar;
     /* The material behind the window. A backend maps it to its native material
      * and leaves the window opaque when it has none. The background is
-     * transparent where the material shows; the components and title bar stay
-     * opaque. Default: CUI_BACKDROP_NONE. */
+     * transparent where the material shows; the components stay opaque.
+     * CUI_BACKDROP_TRANSLUCENT and CUI_BACKDROP_BLUR_ALWAYS are layered windows,
+     * which Windows gives no system title bar, border or shadow; use
+     * custom_title_bar and cui_title_bar for a title bar in those modes.
+     * Default: CUI_BACKDROP_NONE. */
     cui_window_backdrop backdrop;
     /* How much of what is behind a CUI_BACKDROP_TRANSLUCENT window shows through
      * its background: 0 is fully transparent (the default), 255 is opaque.

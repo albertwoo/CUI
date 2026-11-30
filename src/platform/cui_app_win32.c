@@ -102,7 +102,6 @@ static void cui__win32_alpha_dib_release(cui__win32 *w);
 static uint8_t *cui__win32_scratch(cui__win32 *w, size_t size);
 static bool cui__win32_alpha_dib(cui_app *app, int width, int height);
 static bool cui__win32_present_layered(cui_app *app, const void *bgra, int width, int height, int stride);
-static LRESULT cui__win32_layered_hit_test(cui_app *app, HWND hwnd, LPARAM lp);
 
 double cui__plat_now(void) {
     static LARGE_INTEGER freq;
@@ -166,7 +165,7 @@ static void cui__win32_dark_titlebar(HWND hwnd, bool dark) {
  * the materials and the always-on blur, `opacity` for the translucent mode);
  * cui__plat_present keeps that alpha when it puts a software frame on screen, and the
  * OpenGL surface is composed with it. The translucent and always-on blur modes use a
- * layered window, so they draw their title bar; the others keep the system title bar. */
+ * layered window, which Windows gives no system title bar; the others keep it. */
 static bool cui__win32_legacy_acrylic(HWND hwnd, bool enable, bool dark) {
     static PFN_SetWindowCompositionAttribute set;
     static bool tried;
@@ -211,7 +210,7 @@ static bool cui__win32_set_backdrop(cui_app *app, cui_window_backdrop backdrop) 
 
     /* A translucent background and the always-on blur need a layered window for
      * per-pixel alpha. The window, sidebar and popover materials stay ordinary
-     * windows with the system title bar. */
+     * windows with the system title bar; a layered window has none. */
     LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     LONG_PTR wanted = ex & ~(LONG_PTR)WS_EX_LAYERED;
     if (layered) wanted |= WS_EX_LAYERED;
@@ -578,10 +577,6 @@ static LRESULT CALLBACK cui__win32_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
     case WM_CLOSE:
         app->running = false;
         return 0;
-    case WM_NCHITTEST:
-        if (w && (w->backdrop == CUI_BACKDROP_BLUR_ALWAYS || w->backdrop == CUI_BACKDROP_TRANSLUCENT))
-            return cui__win32_layered_hit_test(app, hwnd, lp);
-        break;
     case WM_SIZE:
         if (w) {
             w->width = LOWORD(lp);
@@ -1011,131 +1006,35 @@ static bool cui__win32_layered_geometry(cui__win32 *w, int *ox, int *oy, int *ww
     return *ww > 0 && *wh > 0;
 }
 
-static int cui__win32_button_width(cui__win32 *w) {
-    int bw = cui__win32_metric(SM_CXSIZE, cui__win32_dpi(w->hwnd));
-    return bw > 0 ? bw : (int)(30 * w->scale + 0.5f);
+/* Source-over a premultiplied pixel on a layered DIB pixel. */
+static void cui__win32_blend_pixel(uint32_t *dst, uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
+    uint32_t inv = 255 - a;
+    uint32_t d = *dst;
+    uint32_t dr = r + (((d >> 16) & 0xFF) * inv) / 255;
+    uint32_t dg = g + (((d >> 8) & 0xFF) * inv) / 255;
+    uint32_t db = b + ((d & 0xFF) * inv) / 255;
+    uint32_t da = a + (((d >> 24) & 0xFF) * inv) / 255;
+    *dst = (da << 24) | (dr << 16) | (dg << 8) | db;
 }
 
-/* A layered window cannot show the system non-client area: its bitmap covers the whole
- * window. Draw the caption, icon and buttons into that bitmap and let the window's
- * WM_NCHITTEST route the clicks to the caption and the system buttons. */
-static void cui__win32_draw_title_bar(cui_app *app, HDC dc, int ww, int wh, int ox, int oy) {
-    cui__win32 *w = cui__w(app);
-    cui_color bg = app->ui->theme.colors[CUI_TOKEN_SURFACE];
-    cui_color fg = app->ui->theme.colors[CUI_TOKEN_FOREGROUND];
-    HBRUSH brush = CreateSolidBrush(RGB(bg.r, bg.g, bg.b));
-    RECT all = { 0, 0, ww, wh };
-    FillRect(dc, &all, brush);
-    DeleteObject(brush);
-
-    int bw = cui__win32_button_width(w);
-    int g = (int)(5 * w->scale + 0.5f);
-    if (g < 3) g = 3;
-    LONG_PTR style = GetWindowLongPtrW(w->hwnd, GWL_STYLE);
-    bool can_min = (style & WS_MINIMIZEBOX) != 0;
-    bool can_max = (style & WS_MAXIMIZEBOX) != 0;
-    int count = 1 + (can_min ? 1 : 0) + (can_max ? 1 : 0);
-    HPEN pen = CreatePen(PS_SOLID, 1, RGB(fg.r, fg.g, fg.b));
-    HGDIOBJ old_pen = SelectObject(dc, pen);
-    HGDIOBJ old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    int cy = oy / 2;
-    int close_x = ww - bw + bw / 2;
-    int max_x = ww - 2 * bw + bw / 2;
-    int min_x = ww - (can_max ? 3 : 2) * bw + bw / 2;
-    if (bw > 0) {
-        if (can_min) {
-            MoveToEx(dc, min_x - g, cy + g / 2, NULL);
-            LineTo(dc, min_x + g, cy + g / 2);
-        }
-        if (can_max) {
-            if (IsZoomed(w->hwnd)) {
-                Rectangle(dc, max_x - g + 2, cy - g - 2, max_x + g + 2, cy + g - 2);
-                Rectangle(dc, max_x - g - 2, cy - g + 2, max_x + g - 2, cy + g + 2);
-            } else {
-                Rectangle(dc, max_x - g, cy - g, max_x + g, cy + g);
-            }
-        }
-        MoveToEx(dc, close_x - g, cy - g, NULL);
-        LineTo(dc, close_x + g, cy + g);
-        MoveToEx(dc, close_x - g, cy + g, NULL);
-        LineTo(dc, close_x + g, cy - g);
-    }
-    SelectObject(dc, old_brush);
-    SelectObject(dc, old_pen);
-    DeleteObject(pen);
-
-    int icon_size = cui__win32_metric(SM_CXSMICON, cui__win32_dpi(w->hwnd));
-    if (icon_size <= 0) icon_size = (int)(16 * w->scale + 0.5f);
-    HICON icon = (HICON)(INT_PTR)SendMessageW(w->hwnd, WM_GETICON, ICON_SMALL, 0);
-    if (!icon) icon = (HICON)(INT_PTR)GetClassLongPtrW(w->hwnd, GCLP_HICONSM);
-    int left = ox + 8;
-    if (icon) {
-        DrawIconEx(dc, left, (oy - icon_size) / 2, icon, icon_size, icon_size, 0, NULL, DI_NORMAL);
-        left += icon_size + 8;
-    }
-
-    WCHAR title[256];
-    GetWindowTextW(w->hwnd, title, 256);
-    NONCLIENTMETRICSW ncm;
-    memset(&ncm, 0, sizeof ncm);
-    ncm.cbSize = sizeof ncm;
-    if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof ncm, &ncm, 0)) {
-        HFONT font = CreateFontIndirectW(&ncm.lfCaptionFont);
-        HGDIOBJ old_font = font ? SelectObject(dc, font) : NULL;
-        SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(fg.r, fg.g, fg.b));
-        RECT tr = { left, 0, ww - count * bw - 8, oy };
-        if (tr.right > tr.left) DrawTextW(dc, title, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        if (font) { SelectObject(dc, old_font); DeleteObject(font); }
-    }
-}
-
-static LRESULT cui__win32_layered_hit_test(cui_app *app, HWND hwnd, LPARAM lp) {
-    cui__win32 *w = cui__w(app);
-    int ox, oy, ww, wh;
-    if (!cui__win32_layered_geometry(w, &ox, &oy, &ww, &wh)) return HTCLIENT;
-    RECT wr;
-    GetWindowRect(hwnd, &wr);
-    int x = GET_X_LPARAM(lp) - wr.left;
-    int y = GET_Y_LPARAM(lp) - wr.top;
-    if (x < 0 || y < 0 || x >= ww || y >= wh) return HTNOWHERE;
-    LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-    bool resizable = (style & WS_THICKFRAME) != 0;
-    bool can_min = (style & WS_MINIMIZEBOX) != 0;
-    bool can_max = (style & WS_MAXIMIZEBOX) != 0;
-    int border = ox;
-    if (resizable && y < border) {
-        if (x < border) return HTTOPLEFT;
-        if (x >= ww - border) return HTTOPRIGHT;
-        return HTTOP;
-    }
-    if (y < oy) {
-        /* The caption reaches the window edges; the buttons sit inside it. */
-        int bw = cui__win32_button_width(w);
-        if (bw > 0) {
-            if (x >= ww - bw) return HTCLOSE;
-            if (can_max && x >= ww - 2 * bw) return HTMAXBUTTON;
-            if (can_min && x >= ww - (can_max ? 3 : 2) * bw) return HTMINBUTTON;
-        }
-        return HTCAPTION;
-    }
-    if (resizable) {
-        if (x < border) return y >= wh - border ? HTBOTTOMLEFT : HTLEFT;
-        if (x >= ww - border) return y >= wh - border ? HTBOTTOMRIGHT : HTRIGHT;
-        if (y >= wh - border) return HTBOTTOM;
-    }
-    return HTCLIENT;
-}
-
+/* A translucent background and the always-on blur use a layered window, so the
+ * application supplies every pixel. The system title bar, border and shadow are
+ * therefore not drawn; an app that wants a title bar in these modes sets
+ * custom_title_bar and draws cui_title_bar, which lands in the frame copied here.
+ * The border around the frame keeps the translucent tint. */
 static bool cui__win32_present_layered(cui_app *app, const void *bgra, int width, int height, int stride) {
     cui__win32 *w = cui__w(app);
     int ox, oy, ww, wh;
     if (!cui__win32_layered_geometry(w, &ox, &oy, &ww, &wh)) return false;
     if (!cui__win32_alpha_dib(app, ww, wh)) return false;
-    cui__win32_draw_title_bar(app, w->alpha_dc, ww, wh, ox, oy);
-    GdiFlush();   /* the GDI caption must be in the DIB before the raw alpha pass */
     uint32_t *bits = w->alpha_bits;
-    for (size_t i = 0, n = (size_t)ww * (size_t)wh; i < n; i++) bits[i] |= 0xFF000000;   /* the frame is opaque */
+    uint32_t tint = w->backdrop == CUI_BACKDROP_TRANSLUCENT ? w->opacity : 0;
+    cui_color surface = app->ui->theme.colors[CUI_TOKEN_SURFACE];
+    uint32_t base = (tint << 24) |
+                    (((uint32_t)surface.r * tint / 255) << 16) |
+                    (((uint32_t)surface.g * tint / 255) << 8) |
+                    ((uint32_t)surface.b * tint / 255);
+    for (size_t i = 0, n = (size_t)ww * (size_t)wh; i < n; i++) bits[i] = base;
     int sx = ox < 0 ? -ox : 0, sy = oy < 0 ? -oy : 0;
     int dx = ox < 0 ? 0 : ox, dy = oy < 0 ? 0 : oy;
     int cw = width - sx, ch = height - sy;
@@ -1145,6 +1044,25 @@ static bool cui__win32_present_layered(cui_app *app, const void *bgra, int width
         for (int y = 0; y < ch; y++)
             memcpy((uint8_t *)w->alpha_bits + (size_t)(dy + y) * (size_t)ww * 4 + (size_t)dx * 4,
                    (const uint8_t *)bgra + (size_t)(sy + y) * (size_t)stride + (size_t)sx * 4, (size_t)cw * 4);
+    }
+    /* Windows skips fully transparent pixels when it hit-tests a layered window:
+     * a one-step alpha keeps the clear parts of the window receiving the mouse. */
+    for (size_t i = 0, n = (size_t)ww * (size_t)wh; i < n; i++)
+        if ((bits[i] >> 24) == 0) bits[i] = 0x01000000;
+    /* The system frame is not drawn on a layered window; a one-pixel theme outline
+     * marks the edge that the material would otherwise leave open. */
+    cui_color line = app->ui->theme.colors[CUI_TOKEN_BORDER];
+    uint32_t la = 0x60;
+    uint32_t lr = (uint32_t)line.r * la / 255;
+    uint32_t lg = (uint32_t)line.g * la / 255;
+    uint32_t lb = (uint32_t)line.b * la / 255;
+    for (int x = 0; x < ww; x++) {
+        cui__win32_blend_pixel(&bits[x], lr, lg, lb, la);
+        cui__win32_blend_pixel(&bits[(size_t)(wh - 1) * (size_t)ww + (size_t)x], lr, lg, lb, la);
+    }
+    for (int y = 1; y < wh - 1; y++) {
+        cui__win32_blend_pixel(&bits[(size_t)y * (size_t)ww], lr, lg, lb, la);
+        cui__win32_blend_pixel(&bits[(size_t)y * (size_t)ww + (size_t)(ww - 1)], lr, lg, lb, la);
     }
     POINT src = { 0, 0 };
     SIZE size = { ww, wh };
