@@ -282,6 +282,7 @@ static void cui__win32_sync_frame_theme(cui_app *app) {
     if (!w || !w->hwnd || dark == w->frame_dark) return;
     w->frame_dark = dark;
     cui__win32_dark_titlebar(w->hwnd, dark != 0);
+    (void)cui__win32_legacy_acrylic(w->hwnd, w->backdrop == CUI_BACKDROP_BLUR_ALWAYS, dark != 0);
 }
 
 static int cui__win32_mods(void) {
@@ -728,7 +729,6 @@ static LRESULT CALLBACK cui__win32_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             if (dark >= 0) {
                 cui_set_theme(ui, dark ? CUI_THEME_DARK : CUI_THEME_LIGHT);
                 cui__win32_sync_frame_theme(app);
-                (void)cui__win32_legacy_acrylic(hwnd, app->desc.backdrop == CUI_BACKDROP_BLUR_ALWAYS, dark == 1);
             }
         }
         break;
@@ -984,6 +984,7 @@ static void cui__win32_present_alpha(cui_app *app, const void *bgra, int width, 
     blend.SourceConstantAlpha = 255;
     blend.AlphaFormat = AC_SRC_ALPHA;   /* CUI's frame is premultiplied */
     AlphaBlend(w->hdc, 0, 0, width, height, w->alpha_dc, 0, 0, width, height, blend);
+    GdiFlush();   /* complete the batched blend before the next frame writes alpha_bits */
 }
 
 static uint8_t *cui__win32_scratch(cui__win32 *w, size_t size) {
