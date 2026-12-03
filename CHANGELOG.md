@@ -28,6 +28,7 @@ What changed in CUI, newest first. Every component mentioned here runs live in t
 
 ### Changed
 
+- Windows software windows compose through a WARP Direct3D device instead of a hardware one. The software renderer only copies its finished frame, so the hardware device loaded the GPU driver for nothing: about 20 MB of working set and 46 MB of private memory in a 480x320 window. Composition, the native frame and every backdrop role are unchanged, and a driver that cannot compose through WARP falls back to hardware.
 - `-DCUI_PLATFORM=wayland` now builds the native Wayland window instead of the SDL2 backend held to its Wayland driver, so it needs `wayland-client`, `wayland-egl`, `wayland-cursor`, `xkbcommon`, `wayland-protocols` 1.31 or newer and `wayland-scanner` rather than SDL2. The native window has no input-method support yet: an app that needs it on Wayland can build with `-DCUI_PLATFORM=sdl2` and run with `SDL_VIDEODRIVER=wayland` ([#163](https://github.com/yappologistic/CUI/pull/163)).
 
 ### Fixed

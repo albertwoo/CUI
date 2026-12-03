@@ -340,7 +340,9 @@ void cui__win32_comp_destroy(cui__win32_comp *c) {
     free(c);
 }
 
-static bool cui__comp_create_foreground(cui__win32_comp *c, int width, int height) {
+/* One attempt with the given D3D driver. The caller tries the other one when
+ * composition cannot be built on this driver. */
+static bool cui__comp_foreground(cui__win32_comp *c, int width, int height, D3D_DRIVER_TYPE driver) {
     IDXGIDevice *dxgi = NULL;
     IDXGIAdapter *adapter = NULL;
     IDXGIFactory2 *factory = NULL;
@@ -349,11 +351,8 @@ static bool cui__comp_create_foreground(cui__win32_comp *c, int width, int heigh
     PFN_D3D11_CREATE_DEVICE make_device = CUI__PROC(PFN_D3D11_CREATE_DEVICE, c->d3d_lib, "D3D11CreateDevice");
     cui__dcomp_create_fn make_comp = CUI__PROC(cui__dcomp_create_fn, c->dcomp_lib, "DCompositionCreateDevice");
     if (!make_device || !make_comp) goto failed;
-    HRESULT hr = make_device(NULL, D3D_DRIVER_TYPE_HARDWARE, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    HRESULT hr = make_device(NULL, driver, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                              NULL, 0, D3D11_SDK_VERSION, &c->device, NULL, &c->context);
-    if (FAILED(hr))
-        hr = make_device(NULL, D3D_DRIVER_TYPE_WARP, NULL, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                         NULL, 0, D3D11_SDK_VERSION, &c->device, NULL, &c->context);
     if (FAILED(hr) || FAILED(CUI__QUERY(c->device, cui__dxgi_device, &dxgi)) ||
         FAILED(IDXGIDevice_GetAdapter(dxgi, &adapter)) ||
         FAILED(IDXGIAdapter_GetParent(adapter, &cui__dxgi_factory2, (void **)&factory))) goto failed;
@@ -382,6 +381,16 @@ failed:
     CUI__RELEASE(dxgi);
     if (!ok) cui__comp_release_foreground(c);
     return ok;
+}
+
+/* The software renderer uses this device only to upload the frame it just
+ * rasterized; no draw call runs on it. WARP copies in software and does not
+ * load the GPU driver, whose device can cost tens of megabytes for a copy the
+ * GPU never draws. A system whose composition cannot use a WARP device falls
+ * back to the hardware path. */
+static bool cui__comp_create_foreground(cui__win32_comp *c, int width, int height) {
+    if (cui__comp_foreground(c, width, height, D3D_DRIVER_TYPE_WARP)) return true;
+    return cui__comp_foreground(c, width, height, D3D_DRIVER_TYPE_HARDWARE);
 }
 
 cui__win32_comp *cui__win32_comp_create(HWND hwnd, int width, int height) {
